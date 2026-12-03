@@ -824,6 +824,14 @@ def split_multi_ops(graph: GraphLowering):
         # node-ness and current-graph membership.
         orig_node = origin_in_graph(op.origins, gl.graph)
         if orig_node is None:
+            # A for_each_tile body spliced into this graph keeps origins in the
+            # loop's subgraph, so its fused bodies stay unsplit here; a lowering
+            # that builds one must realize each step itself (see lower_trunc).
+            logger.debug(
+                "split_multi_ops: '%s' not split, no origin in the lowering graph: [%s]",
+                op.get_name(),
+                ", ".join(op_name for op_name, *_ in compute_ops),
+            )
             continue
 
         intermediate_ops = compute_ops[:-1]

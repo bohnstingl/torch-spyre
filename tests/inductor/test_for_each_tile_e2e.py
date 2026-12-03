@@ -101,6 +101,10 @@ from for_each_tile_fixtures import (
     mixed_ea_add_tiled_reference,
     upcast_add_tiled_fn,
     upcast_add_tiled_reference,
+    trunc_to_int_tiled_fn,
+    trunc_to_int_tiled_reference,
+    gather_by_body_index_tiled_fn,
+    gather_by_body_index_tiled_reference,
     add_tiled_fn,
     add_tiled_reference,
     gate_up_silu_tiled_fn,
@@ -944,6 +948,53 @@ class TestForEachTilePointwiseE2E(_DynamoResetTestCase):
 
     def test_mixed_ea_add_tiled_upcast_before_loop(self):
         self._check_mixed_ea_add_tiled(upcast_in_body=False)
+
+    def test_trunc_to_int_in_body(self):
+        """An fp32 -> int32 cast in a loop body truncates toward zero.
+
+        The truncation is several device ops. A fused body of them reaches codegen
+        unsplit inside a loop, which refuses it. Multiples of 1/4 are exact in fp32,
+        and the negative fractions check the rounding direction.
+        """
+        A = ((torch.arange(STICK_ROWS * 32) % 41 - 20) / 4).float()
+        A = A.reshape(STICK_ROWS, 32)
+        compiled = torch.compile(
+            trunc_to_int_tiled_fn, backend="inductor", fullgraph=True, dynamic=False
+        )
+        out = compiled(A.to(DEVICE_NAME), 64)
+
+        torch.testing.assert_close(
+            out.cpu(), trunc_to_int_tiled_reference(A), atol=0, rtol=0
+        )
+
+    def test_gather_by_body_index_tiled(self):
+        """A gathered MoE's per-token step: the body casts its index and gathers.
+
+        Repeated entries within a token are fine for a gather, which only reads.
+        Multiples of 1/64 below 5 survive the device's fp16 format exactly, so every
+        row must come back bit for bit, and no two rows hold the same values.
+        """
+        tokens, k, experts = 4, 8, 16
+        picked = torch.randint(
+            0, experts, (tokens, k), generator=torch.Generator().manual_seed(0)
+        )
+        entries = picked.float()[..., None].expand(tokens, k, 32).contiguous()
+        pool = (torch.arange(experts * STICK_COLS) % 257 / 64).to(torch.float16)
+        pool = pool.reshape(experts, STICK_COLS)
+        compiled = torch.compile(
+            gather_by_body_index_tiled_fn,
+            backend="inductor",
+            fullgraph=True,
+            dynamic=False,
+        )
+        out = compiled(entries.to(DEVICE_NAME), pool.to(DEVICE_NAME))
+
+        torch.testing.assert_close(
+            out.cpu(),
+            gather_by_body_index_tiled_reference(entries, pool),
+            atol=0,
+            rtol=0,
+        )
 
     def test_abs_add_mul_tiled_small(self):
         A = cached_randn((ROWS, COLS))

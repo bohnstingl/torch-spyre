@@ -1066,6 +1066,48 @@ def upcast_add_tiled_reference(A: torch.Tensor) -> torch.Tensor:
     return (A.float() + 1.0).half()
 
 
+def trunc_to_int_tiled_fn(A: torch.Tensor, tile_size: int) -> torch.Tensor:
+    """Map mode: an fp32 -> int32 cast inside the body, which truncates toward zero."""
+
+    def body(_, ops):
+        (a_tile,) = ops
+        return None, a_tile.to(torch.int32)
+
+    _, out = for_each_tile(body, (A,), dims=(0,), tile_size=tile_size, out_dim=0)
+    return out
+
+
+def trunc_to_int_tiled_reference(A: torch.Tensor) -> torch.Tensor:
+    return A.to(torch.int32)
+
+
+def gather_by_body_index_tiled_fn(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    """Map mode, one token per trip: the body casts its index, then gathers with it.
+
+    ``entries`` is ``[T, K, 32]`` fp32 with entry ``k`` of token ``t`` in every lane
+    of its stick, as a gathered MoE builds them. The body reads the entry as the max
+    over the stick, casts it to int32 and gathers those ``K`` rows of ``pool``.
+    """
+
+    def body(_, ops):
+        e_tile, rows = ops
+        index = e_tile.amax(-1).to(torch.int32).reshape(-1)
+        return None, rows[index].unsqueeze(0)
+
+    _, out = for_each_tile(
+        body, (entries, pool), dims=(0, None), tile_size=1, out_dim=0
+    )
+    return out
+
+
+def gather_by_body_index_tiled_reference(
+    entries: torch.Tensor, pool: torch.Tensor
+) -> torch.Tensor:
+    return pool[entries[..., 0].to(torch.int64)]
+
+
 def mixed_ea_add_tiled_fn(
     A: torch.Tensor, B: torch.Tensor, tile_size: int, upcast_in_body: bool
 ) -> torch.Tensor:

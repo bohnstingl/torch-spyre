@@ -2336,10 +2336,11 @@ def lower_trunc(x):
     since the device multiply makes no negative zero. An integer or bool input
     comes back as a copy, since an op's result must not alias its input.
 
-    The clip is Spyre's single clip op (lower_clamp). It and the product are
-    realized with origins of their own, so split_multi_ops can split the bodies
-    that read them: the product reads x twice, which split_multi_ops allows over
-    a view only as a body's last op.
+    The clip is Spyre's single clip op (lower_clamp). Every step is realized as
+    a single-op buffer with an origin of its own, so no fused body is left for
+    split_multi_ops: a body inside a for_each_tile is spliced into the graph with
+    origins in the loop's subgraph, which split_multi_ops cannot anchor its
+    intermediates to, so it would reach codegen unsplit.
     """
     if not x.get_dtype().is_floating_point:
         # Upstream's clone keeps x's layout; ours forces the standard one.
@@ -2348,7 +2349,11 @@ def lower_trunc(x):
     origin_args = () if origin is None else (origin,)
     sign = lower_clamp(x, -1.0, 1.0)
     _ensure_synthetic_origin(sign, torch.ops.aten.clamp.default, origin_args)
-    result = lowering.mul(lowering.floor(lowering.abs(x)), sign)
+    magnitude = lowering.abs(x)
+    _ensure_synthetic_origin(magnitude, torch.ops.aten.abs.default, origin_args)
+    whole = lowering.floor(magnitude)
+    _ensure_synthetic_origin(whole, torch.ops.aten.floor.default, origin_args)
+    result = lowering.mul(whole, sign)
     _ensure_synthetic_origin(result, torch.ops.aten.trunc.default, origin_args)
     return result
 
