@@ -209,6 +209,27 @@ shrinking the padded entry dim moves every stick column after the first.
 Stick-aligned counts (a multiple of 32) are unaffected: the forbiddance never
 fires, and they split exactly as before.
 
+### 4. Spread a short gather index one entry per stick
+
+Splitting in whole index sticks caps a gather at `ceil(Q / 32)` cores, and a
+partial last stick at one. A one-stick index, such as the 32 query tiles of a
+block-slot attention call, therefore runs on one core however many are free. The
+output of an undivided gather cannot be divided either, so it cannot reside in LX,
+and a counted loop that reads it fetches it from HBM on every trip.
+
+`_spread_small_gather_index`
+([enforce_indirect_access_layout.py](https://github.com/torch-spyre/torch-spyre/blob/main/torch_spyre/_inductor/enforce_indirect_access_layout.py))
+handles a gather whose index is a 1-D int32 buffer with a static entry count that
+fills fewer sticks than there are cores. It inserts a relayout copy of the index
+(`_insert_relayout_copy`, a restickify) to the device layout `[Q, 32]` with
+strides `[1, 0]`: entry `j` in lane 0 of stick `j`, the other 31 lanes padding.
+The entry dim then indexes whole sticks, so it splits per entry: the planner
+picks the largest divisor of `Q` within `SENCORES` (`Q = 32` → 32 cores,
+`Q = 40` → 20). No partial last stick is left, so section 3 no longer applies,
+and no core reads a padding lane, since each reads lane 0 of its own sticks. The
+copy moves `Q` sticks (4 KiB for 32 entries). An index of at least as many
+sticks as cores keeps its layout, and so does a scatter's index.
+
 ## Detection: load side vs. store side
 
 Both directions discover their indirect symbols before scheduling via
@@ -241,6 +262,9 @@ space `{d0 = Q = 256, d1 = K = 64, d2 = N = 512}`; the value's gather axis
 | Value tensor | per-core column base diverges | shared at base 0 |
 | Result | wrong (every core reads column 0) | correct |
 
+The 8 index sticks are fewer than the 32 cores, so the index is first spread one
+entry per stick (section 4), and `d0` splits per entry over all 32 cores.
+
 ### Scatter
 
 `out[i] = src` with `out, src : [5, 64, 512]`, `i : [5]` (a permutation),
@@ -255,17 +279,20 @@ stickifies `d0` to `ceil(5 / 32) = 1` stick.
 | Destination | per-core column base pinned, all cores write columns `[0,2)` | shared at base 0, row from `IndirectAccess` |
 | Result | wrong / backend abort | correct (serial — index too small to split) |
 
-In both cases parallelism is set by the index size in sticks: for a 1-D index,
-planner selects largest legal divisor of `ceil(Q / 32)` within `SENCORES`
-(`Q = 256 → 8` sticks → 8 cores; a partial `Q = 40` stays on 1 core;
-`SENCORES = 6` rounds 8 sticks down to 4). A spatial non-stick index
-dimension splits directly. A small index (the scatter `Q = 5` here) runs
+In both cases parallelism is set by the index size. For a 1-D index of at least
+as many sticks as cores, the planner selects the largest legal divisor of
+`ceil(Q / 32)` within `SENCORES` (`Q = 1024` → 32 sticks → 32 cores; a partial
+`Q = 1000` stays on 1 core). A shorter gather index is spread first and splits
+per entry: the largest divisor of `Q` itself (`Q = 256` → 32 cores; `Q = 40` →
+20, or 5 at `SENCORES = 6`). A spatial non-stick index
+dimension splits directly. A small scatter index (`Q = 5` here) runs
 correct-but-serial.
 
 ## Limitations and future work
 
 * **Parallelism is capped by the index size.** The current implementation
-  parallelises only over the index dimension. Workloads with a small, fixed index
+  parallelises only over the index dimension: a gather over at most `Q` cores, a
+  scatter over at most `ceil(Q / 32)`. Workloads with a small, fixed index
   but wide rows — MoE expert gathers (top-k routing), paged-attention KV reads
   (short block tables), wide embedding lookups at small batch — get few cores
   (often 1–2). They are **correct**, but not maximally parallel.
@@ -277,9 +304,10 @@ correct-but-serial.
 
 * **A partial-last-stick index runs on one core.** An entry count that is not a
   multiple of 32 keeps its entry dim unsplit (see
-  [section 3](#3-keep-a-partial-last-stick-entry-dim-on-one-core)). Splitting it
-  would need the last core to iterate a shorter slice than the others, which the
-  per-core iteration cannot express.
+  [section 3](#3-keep-a-partial-last-stick-entry-dim-on-one-core)), unless a
+  gather's index is short enough to be spread (section 4). Splitting it would need
+  the last core to iterate a shorter slice than the others, which the per-core
+  iteration cannot express.
 
 * **Multi-index scatter is not divided.** When the destination index is built
   from more than one index tensor, `_build_indirect_store_subs` cannot
@@ -294,6 +322,7 @@ correct-but-serial.
 | `_inductor/work_division_constraints.py` | `indirect_access_split_domains` maps hard indirect restrictions to `allowed_splits={symbol: {1}}` |
 | `_inductor/work_division.py` | consumes generic legal split domains; `prioritize_indirect_scatter_dimensions` promotes overwrite-scatter entry dims; split encoding and recovery use direct-read reference |
 | `_inductor/spyre_kernel.py` | non-indirect read index in `create_op_spec` |
+| `_inductor/enforce_indirect_access_layout.py` | `_spread_small_gather_index` lays a short 1-D int32 gather index out one entry per stick |
 
 ## See also
 
